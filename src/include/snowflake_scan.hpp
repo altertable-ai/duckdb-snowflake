@@ -11,6 +11,9 @@ struct SnowflakeScanBindData : public ArrowScanFunctionData {
 	// The factory holds the ADBC connection and statement, keeping them alive
 	// during the scan. Same object as ArrowScanFunctionData::factory, typed.
 	shared_ptr<SnowflakeArrowStreamFactory> snowflake_factory;
+	//! Per table column: whether DuckDB may push filters on it to Snowflake.
+	//! Filters on the other columns stay in DuckDB.
+	vector<bool> filter_pushdown_columns;
 
 	explicit SnowflakeScanBindData(const shared_ptr<SnowflakeArrowStreamFactory> &factory_p)
 	    : ArrowScanFunctionData(factory_p), snowflake_factory(factory_p) {

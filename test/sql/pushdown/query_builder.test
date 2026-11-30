@@ -1,5 +1,5 @@
 # name: test/sql/pushdown/query_builder.test
-# description: SnowflakeQueryBuilder identifier quoting (issue #38)
+# description: SnowflakeQueryBuilder identifier quoting (issue #38) and filter literals
 # group: [pushdown]
 
 require snowflake
@@ -53,12 +53,101 @@ SELECT snowflake_render_pushdown_query('DB.SCHEMA.ORDERS', 'C_CUSTKEY,order_id,C
 ----
 true
 
-# Lowercase column reference inside a WHERE clause: the column ref emitted
-# by TransformFilter goes through the same AST serializer as the projection
-# list and needs the same treatment. Was called out as a known limitation
-# in commit 9097cc23; this test brings it in scope.
+# Lowercase column reference inside a WHERE clause gets the same quoting as
+# the projection list.
 
 query I
-SELECT snowflake_render_pushdown_query('DB.SCHEMA.ORDERS', 'order_id', 'order_id') = 'SELECT "order_id" FROM DB.SCHEMA.ORDERS WHERE ("order_id" = ''test_value'')';
+SELECT snowflake_render_pushdown_query('DB.SCHEMA.ORDERS', 'order_id', 'order_id') = 'SELECT "order_id" FROM DB.SCHEMA.ORDERS WHERE "order_id" = ''test_value''';
 ----
 true
+
+# Filter constants are written as Snowflake SQL, not DuckDB SQL. DuckDB writes
+# a TIMESTAMP as CAST(... AS TIMESTAMP_US), which Snowflake rejects.
+# Temporal values carry an explicit format, so the session's input formats and
+# TIMESTAMP_TYPE_MAPPING cannot change their meaning.
+
+query I
+SELECT snowflake_render_pushdown_literal(TIMESTAMP '2025-06-10 12:34:56.789012');
+----
+TO_TIMESTAMP_NTZ('2025-06-10 12:34:56.789012000', 'YYYY-MM-DD HH24:MI:SS.FF9')
+
+query I
+SELECT snowflake_render_pushdown_literal(TIMESTAMP_NS '2025-06-10 12:34:56.123456789');
+----
+TO_TIMESTAMP_NTZ('2025-06-10 12:34:56.123456789', 'YYYY-MM-DD HH24:MI:SS.FF9')
+
+query I
+SELECT snowflake_render_pushdown_literal(TIMESTAMP_MS '2025-06-10 12:34:56.789');
+----
+TO_TIMESTAMP_NTZ('2025-06-10 12:34:56.789000000', 'YYYY-MM-DD HH24:MI:SS.FF9')
+
+# TIMESTAMPTZ is an instant: written in UTC with an explicit offset
+
+query I
+SELECT snowflake_render_pushdown_literal('2025-06-10 12:00:00+02'::TIMESTAMPTZ);
+----
+TO_TIMESTAMP_TZ('2025-06-10 10:00:00.000000000 +00:00', 'YYYY-MM-DD HH24:MI:SS.FF9 TZH:TZM')
+
+query I
+SELECT snowflake_render_pushdown_literal(DATE '2025-06-10');
+----
+TO_DATE('2025-06-10', 'YYYY-MM-DD')
+
+query I
+SELECT snowflake_render_pushdown_literal(TIME '23:59:59.5');
+----
+TO_TIME('23:59:59.500000000', 'HH24:MI:SS.FF9')
+
+query I
+SELECT snowflake_render_pushdown_literal('12:00:00.000000001'::TIME_NS);
+----
+TO_TIME('12:00:00.000000001', 'HH24:MI:SS.FF9')
+
+# Values Snowflake has no equivalent for are not pushed (NULL)
+
+query IIIII
+SELECT
+    snowflake_render_pushdown_literal('infinity'::TIMESTAMP),
+    snowflake_render_pushdown_literal('-infinity'::DATE),
+    snowflake_render_pushdown_literal(DATE '0044-03-15 (BC)'),
+    snowflake_render_pushdown_literal('24:00:00'::TIME),
+    snowflake_render_pushdown_literal(INTERVAL 1 DAY);
+----
+NULL	NULL	NULL	NULL	NULL
+
+# Snowflake reads a backslash in a string literal as an escape: it must be
+# doubled, or a value could end the literal early and inject SQL.
+
+query I
+SELECT snowflake_render_pushdown_literal('C:\new');
+----
+'C:\\new'
+
+query I
+SELECT snowflake_render_pushdown_literal('x\'' OR 1=1 --');
+----
+'x\\'' OR 1=1 --'
+
+query I
+SELECT snowflake_render_pushdown_literal(chr(0));
+----
+'\0'
+
+query IIIIII
+SELECT
+    snowflake_render_pushdown_literal(TRUE),
+    snowflake_render_pushdown_literal(-42::BIGINT),
+    snowflake_render_pushdown_literal(123.450::DECIMAL(18,3)),
+    snowflake_render_pushdown_literal(0.1::DOUBLE),
+    snowflake_render_pushdown_literal(1e300::DOUBLE),
+    snowflake_render_pushdown_literal('\xAB\x00'::BLOB);
+----
+TRUE	-42	123.450	0.1	1e+300	TO_BINARY('AB00', 'HEX')
+
+query III
+SELECT
+    snowflake_render_pushdown_literal('nan'::DOUBLE),
+    snowflake_render_pushdown_literal('inf'::DOUBLE),
+    snowflake_render_pushdown_literal('-inf'::DOUBLE);
+----
+'NaN'::FLOAT	'inf'::FLOAT	'-inf'::FLOAT
