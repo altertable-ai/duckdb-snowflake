@@ -49,6 +49,13 @@ SELECT * FROM snowflake_query('CREATE OR REPLACE TABLE ${SNOWFLAKE_TEST_WRITE_DA
 statement ok
 SELECT * FROM snowflake_query('INSERT INTO ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_TS_TEST.TS_NTZ_6 (ID, CREATED_AT) VALUES (1, ''2026-02-09 05:07:34.488000''::TIMESTAMP_NTZ(6)), (2, ''2025-10-07 07:20:12.488000''::TIMESTAMP_NTZ(6))', 'sf_ts_secret');
 
+# Second fixture: TIMESTAMP_NTZ at Snowflake's default precision, 9
+statement ok
+SELECT * FROM snowflake_query('CREATE OR REPLACE TABLE ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_TS_TEST.TS_NTZ_9 (ID NUMBER, CREATED_AT TIMESTAMP_NTZ)', 'sf_ts_secret');
+
+statement ok
+SELECT * FROM snowflake_query('INSERT INTO ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_TS_TEST.TS_NTZ_9 (ID, CREATED_AT) VALUES (1, ''2025-06-10 12:34:56.123456789''), (2, ''9999-12-31 23:59:59'')', 'sf_ts_secret');
+
 statement ok
 ATTACH '' AS sf_ts (TYPE snowflake, SECRET sf_ts_secret, READ_ONLY);
 
@@ -85,6 +92,26 @@ SELECT
   = (SELECT epoch_us(CREATED_AT) FROM snowflake_query('SELECT CREATED_AT FROM ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_TS_TEST.TS_NTZ_6 WHERE ID = 1', 'sf_ts_secret'));
 ----
 true
+
+# TIMESTAMP_NTZ(9), Snowflake's default precision. The driver sent nanoseconds,
+# which reached the catalog's microsecond TIMESTAMP unscaled (2025 read back as
+# year 57411), and 9999-12-31 overflowed nanoseconds even via snowflake_query().
+# The driver now sends microseconds.
+
+query II
+SELECT ID, CREATED_AT FROM sf_ts.DUCKDB_TS_TEST.TS_NTZ_9 ORDER BY ID;
+----
+1	2025-06-10 12:34:56.123456
+2	9999-12-31 23:59:59
+
+query III
+SELECT ID, CREATED_AT, typeof(CREATED_AT) FROM snowflake_query('SELECT ID, CREATED_AT FROM ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_TS_TEST.TS_NTZ_9 ORDER BY ID', 'sf_ts_secret');
+----
+1	2025-06-10 12:34:56.123456	TIMESTAMP
+2	9999-12-31 23:59:59	TIMESTAMP
+
+statement ok
+SELECT * FROM snowflake_query('DROP TABLE IF EXISTS ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_TS_TEST.TS_NTZ_9', 'sf_ts_secret');
 
 # Cleanup
 statement ok
