@@ -211,6 +211,11 @@ TableFunction GetSnowflakeScanFunction() {
 	return snowflake_query;
 }
 
+static bool SnowflakeSupportsPushdownType(const FunctionData &bind_data, idx_t col_idx) {
+	auto &columns = bind_data.Cast<snowflake::SnowflakeScanBindData>().filter_pushdown_columns;
+	return col_idx < columns.size() && columns[col_idx];
+}
+
 TableFunction GetSnowflakeTableScanFunction(bool enable_pushdown) {
 	// Create a table function for ATTACH
 	// This function is used by SnowflakeTableEntry::GetScanFunction()
@@ -229,6 +234,7 @@ TableFunction GetSnowflakeTableScanFunction(bool enable_pushdown) {
 	// Set pushdown flags based on the enable_pushdown parameter
 	table_scan.projection_pushdown = enable_pushdown;
 	table_scan.filter_pushdown = enable_pushdown;
+	table_scan.supports_pushdown_type = SnowflakeSupportsPushdownType;
 
 	return table_scan;
 }

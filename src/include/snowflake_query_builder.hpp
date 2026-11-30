@@ -3,63 +3,51 @@
 #include "duckdb.hpp"
 #include "duckdb/common/types/value.hpp"
 #include "duckdb/storage/table/scan_state.hpp"
-#include "duckdb/parser/statement/select_statement.hpp"
-#include "duckdb/parser/parsed_expression.hpp"
+#include "duckdb/planner/expression.hpp"
+#include "duckdb/planner/table_filter_set.hpp"
 
 namespace duckdb {
 namespace snowflake {
 
-//! SnowflakeQueryBuilder: AST-based query construction for filter and
-//! projection pushdown
+//! SnowflakeQueryBuilder: writes the Snowflake SQL for a pushed-down scan
 //!
-//! This class builds SQL queries by constructing a DuckDB AST programmatically
-//! from DuckDB's pre-parsed filters and projections, then serializing to SQL.
-//!
-//! Architecture:
-//!   User Query → DuckDB Parser → DuckDB Optimizer → Extracts
-//!   filters/projections
-//!                                                  ↓
-//!   We receive: TableFilterSet (pre-parsed!) + vector<string> (column names)
-//!                                                  ↓
-//!   We build AST: SelectStatement → SelectNode → TableRef + Filters +
-//!   Projections
-//!                                                  ↓
-//!   We serialize: AST.ToString() → "SELECT cols FROM table WHERE conditions"
-//!
-//! Benefits over string manipulation:
-//!   1. Type-safe construction
-//!   2. Automatic escaping and formatting
-//!   3. Leverages DuckDB's SQL serialization logic
+//! DuckDB hands the scan its projected columns and a TableFilterSet. Both are
+//! written straight to Snowflake SQL here. DuckDB's own SQL writer is not used:
+//! it emits DuckDB type names (TIMESTAMP_US, ...) and DuckDB string escaping,
+//! which Snowflake reads differently.
 class SnowflakeQueryBuilder {
 public:
-	//! Build a complete SELECT query using AST construction
+	//! Build a complete SELECT query
 	//! Input:
 	//!   - table_name: Qualified table name (e.g., "database.schema.table")
 	//!   - projection_columns: Columns to select (empty = SELECT *)
-	//!   - filter_set: DuckDB's pre-parsed filters
-	//!   - column_names: Maps column indices to names
-	//! Output: SQL string serialized from AST
+	//!   - filter_set: DuckDB's pushed-down filters
+	//!   - column_names: Maps filter column indices to names
 	static string BuildQuery(const string &table_name, const vector<string> &projection_columns,
 	                         TableFilterSet *filter_set, const vector<string> &column_names);
 
-private:
-	//! Build WHERE clause expression from DuckDB filters
-	//! Returns nullptr if no filters
-	static unique_ptr<ParsedExpression> BuildWhereExpression(TableFilterSet *filter_set,
-	                                                         const vector<string> &column_names);
+	//! Write a constant as a Snowflake SQL expression of the same type and value.
+	//! Returns an empty string if Snowflake cannot represent the value.
+	static string WriteConstant(const Value &value);
 
-	//! Transform a bound filter expression on one column to a ParsedExpression.
-	//! Returns nullptr if the expression cannot be rendered as Snowflake SQL.
-	static unique_ptr<ParsedExpression> TransformFilterExpression(const Expression &expr, const string &column_name);
+	//! Whether filters on a column can be pushed to Snowflake with the same
+	//! result. snowflake_type is the column's Snowflake type from the Arrow field
+	//! metadata (TEXT, VARIANT, ...), empty if the driver did not send it.
+	static bool SupportsFilterPushdown(const string &snowflake_type, const LogicalType &type);
+
+private:
+	//! Build the WHERE clause condition from DuckDB filters
+	//! Returns an empty string if there are no filters
+	static string BuildWhereClause(TableFilterSet *filter_set, const vector<string> &column_names);
+
+	//! Write a bound filter expression on one (already quoted) column as Snowflake SQL.
+	//! Returns an empty string if the expression cannot be written as Snowflake SQL.
+	static string TransformFilterExpression(const Expression &expr, const string &column_name);
 
 	//! True if the filter is an internal filter (optional, dynamic, ...), or an
 	//! AND of only internal filters. Internal filters only prune rows, so they
 	//! can be dropped without a change to the result.
 	static bool IsInternalOnly(const Expression &expr);
-
-	//! Build projection list (SELECT clause expressions)
-	//! Returns empty vector for SELECT *
-	static vector<unique_ptr<ParsedExpression>> BuildProjectionList(const vector<string> &projection_columns);
 };
 
 //! Quote a Snowflake identifier when its characters or case would otherwise

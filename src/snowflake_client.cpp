@@ -229,6 +229,13 @@ void SnowflakeClient::InitializeDatabase(const SnowflakeConfig &config) {
 	status = AdbcDatabaseSetOption(&database, "adbc.snowflake.sql.account", config.account.c_str(), &error);
 	CheckError(status, "Failed to set account", &error);
 
+	// The driver sends timestamps as Arrow nanoseconds by default. TIMESTAMP_NTZ(9), Snowflake's
+	// default, then reached the attached catalog's microsecond TIMESTAMP columns unscaled, and any
+	// value outside 1677-2262 (e.g. 9999-12-31) overflowed. Microseconds cover every Snowflake date.
+	status = AdbcDatabaseSetOption(&database, "adbc.snowflake.sql.client_option.max_timestamp_precision",
+	                               "microseconds", &error);
+	CheckError(status, "Failed to set max timestamp precision", &error);
+
 	// Set custom host/port/protocol for Localstack or private endpoints
 	if (!config.host.empty()) {
 		status = AdbcDatabaseSetOption(&database, "adbc.snowflake.sql.uri.host", config.host.c_str(), &error);
