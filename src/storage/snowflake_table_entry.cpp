@@ -11,6 +11,7 @@
 #include "duckdb/storage/table_storage_info.hpp"
 #include "duckdb/function/table/arrow.hpp"
 #include "duckdb/function/table/arrow/arrow_duck_schema.hpp"
+#include "duckdb/common/arrow/schema_metadata.hpp"
 
 namespace duckdb {
 namespace snowflake {
@@ -107,6 +108,26 @@ TableFunction SnowflakeTableEntry::GetScanFunction(ClientContext &context, uniqu
 		names = snowflake_bind_data->arrow_table.GetNames();
 		return_types = snowflake_bind_data->arrow_table.GetTypes();
 		snowflake_bind_data->all_types = return_types;
+
+		auto &arrow_schema = snowflake_bind_data->schema_root.arrow_schema;
+		for (idx_t i = 0; i < return_types.size(); i++) {
+			string snowflake_type;
+			if (i < static_cast<idx_t>(arrow_schema.n_children) && arrow_schema.children[i]->metadata) {
+				ArrowSchemaMetadata metadata(arrow_schema.children[i]->metadata);
+				// A schema read from a result batch carries Snowflake's logicalType (TEXT, ...). The
+				// driver builds the schema of an empty result itself, with SNOWFLAKE_TYPE (text, ...).
+				snowflake_type = metadata.GetOption("logicalType");
+				if (snowflake_type.empty()) {
+					snowflake_type = metadata.GetOption("SNOWFLAKE_TYPE");
+				}
+				// DECFLOAT arrives as TEXT without a character length
+				if (StringUtil::CIEquals(snowflake_type, "TEXT") && metadata.GetOption("charLength") == "0") {
+					snowflake_type = "DECFLOAT";
+				}
+			}
+			snowflake_bind_data->filter_pushdown_columns.push_back(
+			    SnowflakeQueryBuilder::SupportsFilterPushdown(snowflake_type, return_types[i]));
+		}
 
 		// Set column names on factory for filter building (maps column indices to
 		// names)

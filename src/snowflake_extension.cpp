@@ -46,6 +46,16 @@ inline void SnowflakeRenderPushdownQueryFun(DataChunk &args, ExpressionState &st
 	    });
 }
 
+//! Test-only: exposes SnowflakeQueryBuilder::WriteConstant so query_builder.test
+//! can assert the Snowflake literal written for each DuckDB type. NULL when the
+//! value cannot be pushed to Snowflake.
+inline void SnowflakeRenderPushdownLiteralFun(DataChunk &args, ExpressionState &state, Vector &result) {
+	for (idx_t i = 0; i < args.size(); i++) {
+		auto literal = snowflake::SnowflakeQueryBuilder::WriteConstant(args.data[0].GetValue(i));
+		result.SetValue(i, literal.empty() ? Value(LogicalType::VARCHAR) : Value(literal));
+	}
+}
+
 //! Builds the duckdb_functions() metadata for one of our functions (issue #67).
 //! The bare RegisterFunction(ScalarFunction/TableFunction) overloads have nowhere
 //! to put this, so each function is registered through its CreateXFunctionInfo
@@ -115,6 +125,16 @@ static void LoadInternal(ExtensionLoader &loader) {
 	        "Test helper: returns the SQL the pushdown planner would send to Snowflake for a table, a "
 	        "comma-separated projection list and an optional single equality-filter column. Runs no query.",
 	        "snowflake_render_pushdown_query('DB.SCHEMA.ORDERS', 'C_CUSTKEY,C_MKTSEGMENT', '')"));
+
+	auto snowflake_render_pushdown_literal_function =
+	    ScalarFunction("snowflake_render_pushdown_literal", {LogicalType::ANY}, LogicalType::VARCHAR,
+	                   SnowflakeRenderPushdownLiteralFun);
+	RegisterWithDescription<CreateScalarFunctionInfo>(
+	    loader, std::move(snowflake_render_pushdown_literal_function),
+	    SnowflakeFunctionDescription({"value"},
+	                                 "Test helper: returns the Snowflake SQL literal that filter pushdown writes for a "
+	                                 "value, or NULL if the value cannot be pushed. Runs no query.",
+	                                 "snowflake_render_pushdown_literal(TIMESTAMP '2025-06-10 12:00:00')"));
 
 #ifdef ADBC_AVAILABLE
 	// Register snowflake_scan table function (only available when ADBC is

@@ -1,0 +1,177 @@
+# name: test/sql/pushdown/pushdown_literals.test
+# description: Pushed-down filter constants of every type are valid Snowflake SQL and select the right rows
+# group: [pushdown]
+
+# DuckDB's SQL writer emitted CAST('...' AS TIMESTAMP_US) for a TIMESTAMP
+# constant, which Snowflake rejects, and did not escape backslashes, which
+# Snowflake reads as escapes in string literals. Each query below runs with
+# pushdown on and checks the exact rows, so a constant that Snowflake reads
+# differently from DuckDB fails here.
+
+require snowflake
+
+require-env SNOWFLAKE_ACCOUNT
+
+require-env SNOWFLAKE_USERNAME
+
+require-env SNOWFLAKE_PRIVATE_KEY_FILE
+
+require-env SNOWFLAKE_PRIVATE_KEY_PASSWORD_FILE
+
+require-env SNOWFLAKE_TEST_WRITE_DATABASE
+
+statement ok
+CREATE SECRET sf_literals_secret (
+    TYPE snowflake,
+    ACCOUNT '${SNOWFLAKE_ACCOUNT}',
+    USER '${SNOWFLAKE_USERNAME}',
+    AUTH_TYPE 'key_pair',
+    PRIVATE_KEY_FILE '${SNOWFLAKE_PRIVATE_KEY_FILE}',
+    PRIVATE_KEY_PASSWORD '${SNOWFLAKE_PRIVATE_KEY_PASSWORD_FILE}',
+    DATABASE '${SNOWFLAKE_TEST_WRITE_DATABASE}',
+    WAREHOUSE 'COMPUTE_WH'
+);
+
+statement ok
+SELECT * FROM snowflake_query('CREATE SCHEMA IF NOT EXISTS ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_PUSHDOWN_TEST', 'sf_literals_secret');
+
+statement ok
+SELECT * FROM snowflake_query('CREATE OR REPLACE TABLE ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_PUSHDOWN_TEST.LITERALS (
+    ID NUMBER, N NUMBER(10, 2), F FLOAT, S VARCHAR, B BINARY, D DATE, T TIME,
+    TS6 TIMESTAMP_NTZ(6), TS9 TIMESTAMP_NTZ(9), LTZ TIMESTAMP_LTZ, TZ TIMESTAMP_TZ, V VARIANT)', 'sf_literals_secret');
+
+# Row 2's S holds a single backslash: C:\new
+statement ok
+SELECT * FROM snowflake_query('INSERT INTO ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_PUSHDOWN_TEST.LITERALS
+    SELECT 1, 1.50, 0.1, ''plain'', TO_BINARY(''AB00'', ''HEX''), ''2025-06-10'', ''12:00:00'',
+           ''2025-06-10 00:00:00'', ''2025-06-10 12:34:56.123456789'', ''2025-06-10 10:00:00 +00:00'',
+           ''2025-06-10 12:00:00 +02:00'', PARSE_JSON(''{"a": 1}'')
+    UNION ALL
+    SELECT 2, -3, ''inf''::FLOAT, ''C:\\new'', TO_BINARY(''00'', ''HEX''), ''2025-06-11'', ''23:59:59.5'',
+           ''2025-06-10 23:59:59.999999'', ''2025-06-11 00:00:00'', ''2025-06-11 10:00:00 +00:00'',
+           ''2025-06-11 12:00:00 +02:00'', PARSE_JSON(''"x"'')
+    UNION ALL
+    SELECT 3, NULL, NULL, ''it''''s'', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL', 'sf_literals_secret');
+
+statement ok
+ATTACH '' AS sf_lit (TYPE snowflake, SECRET sf_literals_secret, READ_ONLY, enable_pushdown true);
+
+statement ok
+USE sf_lit.DUCKDB_PUSHDOWN_TEST;
+
+# The original failure: a TIMESTAMP range on a TIMESTAMP_NTZ column
+
+query I
+SELECT count(*) FROM LITERALS WHERE TS6 >= TIMESTAMP '2025-06-10' AND TS6 < TIMESTAMP '2025-06-11';
+----
+2
+
+query I
+SELECT ID FROM LITERALS WHERE TS6 = TIMESTAMP '2025-06-10 23:59:59.999999';
+----
+2
+
+# TIMESTAMP_NTZ(9) holds nanoseconds; the range is evaluated by Snowflake
+query I
+SELECT ID FROM LITERALS WHERE TS9 > TIMESTAMP '2025-06-10 12:00:00' AND TS9 < TIMESTAMP '2025-06-10 13:00:00';
+----
+1
+
+# TIMESTAMP_LTZ and TIMESTAMP_TZ compare as instants
+
+query I
+SELECT ID FROM LITERALS WHERE LTZ < '2025-06-11 00:00:00+00'::TIMESTAMPTZ;
+----
+1
+
+query I
+SELECT ID FROM LITERALS WHERE TZ = '2025-06-10 10:00:00+00'::TIMESTAMPTZ;
+----
+1
+
+query I
+SELECT ID FROM LITERALS WHERE D = DATE '2025-06-10';
+----
+1
+
+query I
+SELECT ID FROM LITERALS WHERE T > TIME '13:00:00';
+----
+2
+
+# Strings: quotes and backslashes reach Snowflake unchanged
+
+query I
+SELECT ID FROM LITERALS WHERE S = 'C:\new';
+----
+2
+
+# The string filter is pushed: no DuckDB filter above the scan
+query II
+EXPLAIN SELECT ID FROM LITERALS WHERE S = 'C:\new';
+----
+physical_plan	<!REGEX>:(?s).*─ Filter .*
+
+query I
+SELECT ID FROM LITERALS WHERE S = 'it''s';
+----
+3
+
+query I
+SELECT ID FROM LITERALS WHERE S IN ('plain', 'C:\new') ORDER BY ID;
+----
+1
+2
+
+query I
+SELECT count(*) FROM LITERALS WHERE S = 'x\'' OR 1=1 --';
+----
+0
+
+query I
+SELECT ID FROM LITERALS WHERE B = '\xAB\x00'::BLOB;
+----
+1
+
+query I
+SELECT ID FROM LITERALS WHERE N < 0;
+----
+2
+
+query I
+SELECT ID FROM LITERALS WHERE F = 0.1;
+----
+1
+
+query I
+SELECT ID FROM LITERALS WHERE F = 'inf'::DOUBLE;
+----
+2
+
+query I
+SELECT ID FROM LITERALS WHERE F > '-inf'::DOUBLE ORDER BY ID;
+----
+1
+2
+
+# VARIANT values arrive as JSON text: the filter must stay in DuckDB, where it
+# compares that text. Pushed to Snowflake it would compare the VARIANT itself.
+
+query I
+SELECT ID FROM LITERALS WHERE V = '"x"';
+----
+2
+
+query II
+EXPLAIN SELECT ID FROM LITERALS WHERE V = '"x"';
+----
+physical_plan	<REGEX>:(?s).*─ Filter .*
+
+statement ok
+USE memory;
+
+statement ok
+DETACH sf_lit;
+
+statement ok
+SELECT * FROM snowflake_query('DROP TABLE IF EXISTS ${SNOWFLAKE_TEST_WRITE_DATABASE}.DUCKDB_PUSHDOWN_TEST.LITERALS', 'sf_literals_secret');
